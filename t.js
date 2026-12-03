@@ -3,9 +3,11 @@
  */
 (() => {
   if (window.TTBackExternal) return;
-  const state = window.TTBackExternal = { version: 4, revision: 8, parseCalls: 0, commandCalls: 0, menusSeen: 0, menusHooked: 0, upstreamLoaded: false, lastBack: null };
+  const state = window.TTBackExternal = { version: 4, revision: 12, parseCalls: 0, commandCalls: 0, menusSeen: 0, menusHooked: 0, upstreamLoaded: false, lastBack: null };
   const vendor = 'https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js';
-  let pressed = false;
+  let backPress = null;
+  let replayingBack = false;
+  const backHoldMs = 900;
   let badge;
   let badgeTimer;
   function notice(text, milliseconds = 5000) {
@@ -88,15 +90,15 @@
   function isRestoreItem(item) {
     const endpoint = item && item.menuServiceItemRenderer && item.menuServiceItemRenderer.serviceEndpoint;
     const commands = endpoint && endpoint.commandExecutorCommand && endpoint.commandExecutorCommand.commands;
-    return Array.isArray(commands) && commands.some(isRestoreCommand);
+    return isRestoreCommand(endpoint) || Array.isArray(commands) && commands.some(isRestoreCommand);
   }
   function restoreMenuItem() {
     return { menuServiceItemRenderer: {
-      text: { runs: [{ text: 'Voltar ao vídeo em reprodução' }] },
-      serviceEndpoint: { commandExecutorCommand: { commands: [
-        { signalAction: { signal: 'POPUP_BACK' } },
-        { playlistEditEndpoint: { customAction: { action: restoreAction } } },
-      ] } }, trackingParams: null,
+      text: { runs: [{ text: 'Voltar ao vídeo do miniplayer' }] },
+      // Use the same endpoint type as the visible native Add to Queue item.
+      serviceEndpoint: { clickTrackingParams: null,
+        playlistEditEndpoint: { customAction: { action: restoreAction } },
+      }, trackingParams: null,
     } };
   }
   function rememberItems(items) {
@@ -196,14 +198,21 @@
       const original = client.resolveCommand;
       const wrapped = function (command) {
         state.commandCalls++;
-        if (isRestoreCommand(command)) {
+        function returnFromMenu(closeMenu) {
+          if (closeMenu) client.resolveCommand({ signalAction: { signal: 'POPUP_BACK' } });
           const info = restoreInfo();
           if (!info || !restoreVideo(info.video)) notice('Não foi possível voltar ao vídeo.');
           return true;
         }
+        if (isRestoreCommand(command)) return returnFromMenu(true);
         const commands = command && command.commandExecutorCommand && command.commandExecutorCommand.commands;
         if (Array.isArray(commands) && commands.some(isRestoreCommand)) {
-          for (const child of commands) client.resolveCommand(child);
+          let closed = false;
+          for (const child of commands) {
+            if (isRestoreCommand(child)) returnFromMenu(!closed);
+            else client.resolveCommand(child);
+            if (child && child.signalAction && child.signalAction.signal === 'POPUP_BACK') closed = true;
+          }
           return true;
         }
         decorateSafely(command);
@@ -215,78 +224,89 @@
     decorateSafely(window.ytInitialData);
     refreshCachedMenus();
   }
-  function back(event) {
-    if (![4, 27, 166, 461, 10009].includes(event.keyCode)
-      && !['Escape', 'BrowserBack', 'GoBack'].includes(event.key)) return;
-    const stop = () => { event.preventDefault(); event.stopImmediatePropagation(); };
-    if (pressed) {
-      stop();
-      if (event.type === 'keyup') pressed = false;
-      return;
-    }
-    if (event.type !== 'keydown' || event.repeat) return;
+  function canMinimize() {
     const player = document.querySelector('ytlr-player');
     const video = document.querySelector('video');
-    state.lastBack = { keyCode: event.keyCode, key: event.key,
-      playerClass: player && player.className, hash: location.hash,
-      pip: window.isPipPlaying, videoReady: video && video.readyState };
-    if (window.isPipPlaying !== false || !video || !video.readyState || video.ended
-      || document.querySelector('input:focus,textarea:focus,[contenteditable="true"]:focus')
-      || !watchPage(player) || visibleDialog(player)) return;
-    const client = router();
-    if (!client) return;
+    return window.isPipPlaying === false && video && video.readyState && !video.ended
+      && !document.hidden
+      && !document.querySelector('input:focus,textarea:focus,[contenteditable="true"]:focus')
+      && watchPage(player) && !visibleDialog(player) && !!router();
+  }
+  function cancelBackPress() {
+    if (backPress) clearTimeout(backPress.timer);
+    backPress = null;
+  }
+  function minimizeHeldBack(press) {
+    if (backPress !== press || press.attempted) return;
+    press.attempted = true;
+    if (!canMinimize()) return;
     try {
-      if (!client.resolveCommand({ customAction: { action: 'ENTER_MP' } })) return;
-      pressed = true;
-      stop();
-      notice('TT Voltar r8 — miniplayer solicitado. Segure OK para diagnóstico.', 12000);
+      press.minimized = !!router().resolveCommand({ customAction: { action: 'ENTER_MP' } });
+      if (press.minimized) state.lastBack.gesture = 'long';
     } catch (error) {
       state.lastBack.error = String(error && error.message || error);
       notice('Voltar: não foi possível abrir o miniplayer.');
     }
   }
+  function replayShortBack(press) {
+    // TizenTube itself uses createEvent/initEvent for its Escape action.
+    // Replay on release so the native app decides how to dismiss suggestions,
+    // controls and navigation. Do not substitute a history command here.
+    const target = press.target && press.target.isConnected !== false
+      && typeof press.target.dispatchEvent === 'function' ? press.target : document;
+    replayingBack = true;
+    try {
+      for (const type of press.keypress ? ['keydown', 'keypress', 'keyup'] : ['keydown', 'keyup']) {
+        const event = document.createEvent('Event');
+        event.initEvent(type, true, true);
+        for (const [name, value] of Object.entries({ keyCode: press.keyCode, which: press.keyCode,
+          key: press.key, code: press.code, repeat: false })) {
+          Object.defineProperty(event, name, { configurable: true, value });
+        }
+        target.dispatchEvent(event);
+      }
+      state.lastBack.gesture = 'short';
+    } catch (error) {
+      state.lastBack.error = String(error && error.message || error);
+      notice('Não foi possível executar Voltar.');
+    } finally { replayingBack = false; }
+  }
+  function back(event) {
+    if (replayingBack) return;
+    if (![4, 27, 166, 461, 10009].includes(event.keyCode)
+      && !['Escape', 'BrowserBack', 'GoBack'].includes(event.key)) return;
+    const stop = () => { event.preventDefault(); event.stopImmediatePropagation(); };
+    if (backPress) {
+      stop();
+      if (event.type === 'keypress') backPress.keypress = true;
+      if (event.type === 'keyup') {
+        const press = backPress;
+        clearTimeout(press.timer);
+        if (Date.now() - press.started >= backHoldMs) minimizeHeldBack(press);
+        backPress = null;
+        if (!press.minimized) replayShortBack(press);
+      }
+      return;
+    }
+    if (event.type !== 'keydown' || event.repeat || !canMinimize()) return;
+    const player = document.querySelector('ytlr-player');
+    const video = document.querySelector('video');
+    state.lastBack = { keyCode: event.keyCode, key: event.key,
+      playerClass: player && player.className, hash: location.hash,
+      pip: window.isPipPlaying, videoReady: video && video.readyState };
+    const press = backPress = { started: Date.now(), keyCode: event.keyCode,
+      key: event.key, code: event.code, target: event.target, keypress: false,
+      attempted: false, minimized: false };
+    press.timer = setTimeout(() => minimizeHeldBack(press), backHoldMs);
+    stop();
+  }
+  addEventListener('blur', cancelBackPress, true);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancelBackPress(); }, true);
   for (const type of ['keydown', 'keypress', 'keyup']) addEventListener(type, back, true);
   // Refresh cached native arrays before the app opens the menu; never consume OK.
   addEventListener('keydown', event => {
     if (event.keyCode === 13 || event.keyCode === 23 || event.key === 'Enter') refreshCachedMenus();
   }, true);
-  let diagnosticTimer;
-  let diagnosticHeld = false;
-  let diagnosticStarted = 0;
-  function showMenuDiagnostic() {
-    const video = document.querySelector('video');
-    let lists = 0, own = 0;
-    for (const reference of cachedMenus) {
-      const items = reference.deref();
-      if (!items) continue;
-      lists++;
-      own += items.filter(isRestoreItem).length;
-    }
-    // Only flags/counters on this screen. No titles, video IDs or account data.
-    notice('Diagnóstico r8 | MP=' + String(window.isPipPlaying)
-      + ' | V=' + (video ? video.readyState : 'ausente')
-      + ' | retorno=' + Number(!!restoreInfo())
-      + ' | JSON=' + state.parseCalls + ' | comandos=' + state.commandCalls
-      + ' | menus=' + state.menusHooked + '/' + state.menusSeen
-      + ' | listas=' + lists + ' | itens=' + own
-      + ' | erro=' + Number(!!state.menuError), 20000);
-  }
-  function diagnosticKey(event) {
-    if (![13, 23].includes(event.keyCode) && event.key !== 'Enter') return;
-    if (event.type === 'keydown' && !diagnosticHeld) {
-      diagnosticHeld = true;
-      diagnosticStarted = Date.now();
-      diagnosticTimer = setTimeout(showMenuDiagnostic, 1100);
-    } else if (event.type === 'keyup') {
-      diagnosticHeld = false;
-      clearTimeout(diagnosticTimer);
-      if (Date.now() - diagnosticStarted >= 500) setTimeout(showMenuDiagnostic, 300);
-    }
-  }
-  addEventListener('keydown', diagnosticKey, true);
-  addEventListener('keyup', diagnosticKey, true);
-  addEventListener('contextmenu', () => setTimeout(showMenuDiagnostic, 300), true);
-  notice('Cobalt pessoal v4: carregando…');
   try {
     const url = vendor + '?v=' + Date.now();
     const script = document.createElement('script');
@@ -305,7 +325,6 @@
       state.upstreamLoaded = true;
       installMenuHooks();
       menuPoll = setInterval(installMenuHooks, 500);
-      notice('TT Voltar r8 — diagnóstico do menu ativo.', 20000);
     };
     script.onerror = () => { state.upstreamError = true; notice('Falha ao carregar o TizenTube.', 15000); };
     (document.head || document.documentElement).appendChild(script);
