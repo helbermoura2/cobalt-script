@@ -3,7 +3,7 @@
  */
 (() => {
   if (window.TTBackExternal) return;
-  const state = window.TTBackExternal = { version: 4, revision: 12, parseCalls: 0, commandCalls: 0, menusSeen: 0, menusHooked: 0, upstreamLoaded: false, lastBack: null };
+  const state = window.TTBackExternal = { version: 4, revision: 13, parseCalls: 0, commandCalls: 0, menusSeen: 0, menusHooked: 0, upstreamLoaded: false, lastBack: null };
   const vendor = 'https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js';
   let backPress = null;
   let replayingBack = false;
@@ -307,6 +307,17 @@
   addEventListener('keydown', event => {
     if (event.keyCode === 13 || event.keyCode === 23 || event.key === 'Enter') refreshCachedMenus();
   }, true);
+  try {
+    // Mosaico updates the integrated Cobalt through its own signed APK channel.
+    const key = 'ytaf-configuration';
+    const saved = window.localStorage.getItem(key);
+    const parsed = saved ? JSON.parse(saved) : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.enableUpdater !== false) {
+      window.localStorage.setItem(key, JSON.stringify({ ...parsed, enableUpdater: false }));
+    }
+  } catch (error) {
+    state.updateConfigError = String(error && error.message || error);
+  }
   try {
     const url = vendor + '?v=' + Date.now();
     const script = document.createElement('script');
